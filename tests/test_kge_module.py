@@ -2,6 +2,7 @@ import torch
 
 from kge_module import (
     DEFAULT_ENTITY_NAMES,
+    TrafficRegulationKGE,
     get_traffic_entity_metadata,
     retrieve_relevant_traffic_entities,
 )
@@ -43,3 +44,34 @@ def test_selector_uses_safety_defaults_when_no_keyword_matches():
     names = [get_traffic_entity_metadata(int(idx))["name"] for idx in entity_ids[0]]
 
     assert names == list(DEFAULT_ENTITY_NAMES[:3])
+
+
+def test_kge_forward_projects_to_llm_hidden_size():
+    module = TrafficRegulationKGE(kge_dim=8, llm_hidden_size=16)
+    entity_ids = torch.tensor([[0, 1, 2]], dtype=torch.long)
+
+    projected = module(entity_ids)
+
+    assert projected.shape == (1, 3, 16)
+    assert torch.isfinite(projected).all()
+
+
+def test_kge_fallback_initialization_is_deterministic():
+    first = TrafficRegulationKGE(kge_dim=8, llm_hidden_size=16)
+    second = TrafficRegulationKGE(kge_dim=8, llm_hidden_size=16)
+
+    assert torch.allclose(first.entity_embeddings.weight, second.entity_embeddings.weight)
+
+
+def test_kge_loads_external_tensor_embeddings(tmp_path):
+    embedding_path = tmp_path / "traffic_embeddings.pt"
+    saved_embeddings = torch.arange(12 * 8, dtype=torch.float32).reshape(12, 8) / 100.0
+    torch.save(saved_embeddings, embedding_path)
+
+    module = TrafficRegulationKGE(
+        kge_dim=8,
+        llm_hidden_size=16,
+        embedding_path=str(embedding_path),
+    )
+
+    assert torch.allclose(module.entity_embeddings.weight.detach(), saved_embeddings)

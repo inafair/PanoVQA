@@ -108,7 +108,13 @@ _DEFAULT_ENTITY_IDS: Sequence[int] = tuple(
 
 
 class TrafficRegulationKGE(nn.Module):
-    def __init__(self, kge_dim, llm_hidden_size):
+    def __init__(
+        self,
+        kge_dim: int,
+        llm_hidden_size: int,
+        embedding_path: Optional[str] = None,
+        num_entities: Optional[int] = None,
+    ):
         """
         Traffic Regulation Knowledge Graph Embedding Module
         :param kge_dim: Dimension of the pre-trained Knowledge Graph Embeddings.
@@ -117,6 +123,7 @@ class TrafficRegulationKGE(nn.Module):
         super().__init__()
         self.kge_dim = kge_dim
         self.llm_hidden_size = llm_hidden_size
+        self.num_entities = num_entities or len(TRAFFIC_ENTITIES)
 
         self.projector = nn.Sequential(
             nn.Linear(self.kge_dim, self.llm_hidden_size),
@@ -124,12 +131,64 @@ class TrafficRegulationKGE(nn.Module):
             nn.Linear(self.llm_hidden_size, self.llm_hidden_size),
         )
 
-        self.num_entities = len(TRAFFIC_ENTITIES)
         self.entity_embeddings = nn.Embedding(self.num_entities, self.kge_dim)
+        self._reset_projector()
+        self._load_or_init_embeddings(embedding_path)
 
-    def forward(self, entity_ids):
+    def _reset_projector(self) -> None:
+        generator = torch.Generator(device="cpu")
+        generator.manual_seed(20260507)
+        for module in self.projector:
+            if isinstance(module, nn.Linear):
+                nn.init.xavier_uniform_(module.weight, generator=generator)
+                nn.init.zeros_(module.bias)
+
+    def _load_or_init_embeddings(self, embedding_path: Optional[str]) -> None:
+        if embedding_path:
+            try:
+                loaded = torch.load(embedding_path, map_location="cpu")
+                if isinstance(loaded, dict):
+                    loaded = loaded.get("entity_embeddings", loaded.get("embeddings"))
+                if not isinstance(loaded, torch.Tensor):
+                    raise TypeError(
+                        "KGE file must contain a tensor or a dict with "
+                        "entity_embeddings/embeddings."
+                    )
+                if loaded.shape != (self.num_entities, self.kge_dim):
+                    raise ValueError(
+                        "KGE shape mismatch: expected "
+                        f"{(self.num_entities, self.kge_dim)}, got {tuple(loaded.shape)}."
+                    )
+                with torch.no_grad():
+                    self.entity_embeddings.weight.copy_(loaded.float())
+                return
+            except Exception as exc:
+                print(
+                    f"[KGE] Could not load embeddings from {embedding_path}: {exc}. "
+                    "Using deterministic fallback embeddings."
+                )
+
+        fallback = self._build_deterministic_embeddings(self.num_entities, self.kge_dim)
+        with torch.no_grad():
+            self.entity_embeddings.weight.copy_(fallback)
+
+    @staticmethod
+    def _build_deterministic_embeddings(num_entities: int, kge_dim: int) -> torch.Tensor:
+        entity_axis = torch.arange(num_entities, dtype=torch.float32).unsqueeze(1) + 1.0
+        dim_axis = torch.arange(kge_dim, dtype=torch.float32).unsqueeze(0) + 1.0
+        embeddings = (
+            torch.sin(entity_axis * dim_axis / 17.0)
+            + torch.cos(entity_axis / (dim_axis + 1.0))
+        )
+        return torch.nn.functional.normalize(embeddings, dim=-1)
+
+    def forward(self, entity_ids: torch.Tensor) -> torch.Tensor:
         raw_kge = self.entity_embeddings(entity_ids)
         return self.projector(raw_kge)
+
+    def describe_entities(self, entity_ids: torch.Tensor) -> List[Dict[str, object]]:
+        flat_ids = entity_ids.detach().cpu().reshape(-1).tolist()
+        return [get_traffic_entity_metadata(int(entity_id)) for entity_id in flat_ids]
 
 
 def _normalize_query(query_text: str) -> str:
